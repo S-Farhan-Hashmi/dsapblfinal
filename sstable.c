@@ -146,12 +146,13 @@ kv_status_t sstable_get(SSTable *sstable, const char *key, char *out_value, kv_l
 	            status = KV_ERR_INVALID;
 	            break;
 	        }
-			// scans the initial max value len of the mem area pointer by value till it reaches the null char but memchr returns void , doesnt make sense to me
+			// scans the initial max value len of the mem area pointer by value for the null char 
+			// this if block only runs if the scan doesnt give a null char 
 	        if (!memchr(record.value, '\0', KV_MAX_VALUE_LEN)) {
 	            status = KV_ERR_INVALID;
 	            break;
 	        }
-			// puts the strlen bytes from mem area value to mem area out_value
+			// puts the strlen bytes + 1 (null char) from mem area value to mem area out_value
 	        memcpy(out_value, record.value, strlen(record.value) + 1);
 	        *result = KV_FOUND;
 	        resolved = true;
@@ -160,13 +161,63 @@ kv_status_t sstable_get(SSTable *sstable, const char *key, char *out_value, kv_l
 	}
 
 	// i dont think this condition will be ever reached so seems redundant cuz the above for covers all of the cases
-	if (status == KV_OK && !resolved) {
+	/*	if (status == KV_OK && !resolved) {
 	    *result = KV_NOT_FOUND;
-	}
+	} */
 
-	// sets the file position indicator back to the start so that next time it starts from beginning and not where this call ended | seems redundant again cuz in the beginning of func it sets to the start of file 
+	// sets the file position indicator back to the start so that next time it starts from beginning and not where this call ended 
+	// seems redundant again cuz in the beginning of func it sets to the start of file -> prevents keeping pos indicator at unknown position
 	if (fseek(sstable->file, 0, SEEK_SET) != 0) {
 	    return KV_ERR_IO;
 	}
 	return status;
+}
+
+kv_status_t sstable_iter_open(SSTable *sstable, SSTableIterator **out) {
+    if (!sstable || !sstable->file || !out) {
+        return KV_ERR_INVALID;
+    }
+
+    *out = NULL;
+    SSTableIterator *iterator = malloc(sizeof(*iterator));
+    if (!iterator) {
+        return KV_ERR_NOMEM;
+    }
+
+    iterator->sstable = sstable;
+    iterator->current_record = 0;
+    *out = iterator;
+    return KV_OK;
+}
+
+bool sstable_iter_next(SSTableIterator *iterator, kv_record_t *out) {
+    if (!iterator || !iterator->sstable || !iterator->sstable->file || !out) {
+        return false;
+    }
+	// this case is when the iterator has gone past the last record of the file and hence reached eof
+    if (iterator->current_record >= iterator->sstable->record_count) {
+        return false;
+    }
+	
+	// the position from which it has to iterate
+    size_t offset = iterator->current_record * sizeof(kv_record_t);
+    if (fseek(iterator->sstable->file, (long)offset, SEEK_SET) != 0) {
+        return false;
+    }
+	
+    kv_record_t record;
+    if (fread(&record, sizeof(record), 1, iterator->sstable->file) != 1) {
+        (void)fseek(iterator->sstable->file, 0, SEEK_SET);
+        return false;
+    }
+
+    *out = record;
+    ++iterator->current_record;
+    // here we put the position indicator back to a known place instead of just leaving it there at the last record
+	(void)fseek(iterator->sstable->file, 0, SEEK_SET);
+    return true;
+}
+
+void sstable_iter_close(SSTableIterator *iterator) {
+    free(iterator);
 }
