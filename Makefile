@@ -6,7 +6,7 @@ PERSON_A_SOURCES = skiplist.c memtable.c database.c
 MOCK_STORAGE_SOURCES = tests/fake_storage.c
 REAL_STORAGE_SOURCES = storage.c sstable.c bloom.c heap.c compaction.c
 
-.PHONY: all test test-skiplist test-memtable test-database test-sanitize integration clean
+.PHONY: all test test-skiplist test-memtable test-database test-sstable test-sanitize integration clean
 all: mini_lsm
 
 # Standalone demonstration uses the test-only in-memory storage substitute.
@@ -25,15 +25,21 @@ test-database: $(PERSON_A_SOURCES) tests/test_database.c $(MOCK_STORAGE_SOURCES)
 	$(CC) $(CFLAGS) -o test_database $(PERSON_A_SOURCES) tests/test_database.c $(MOCK_STORAGE_SOURCES)
 	./test_database
 
-test: test-skiplist test-memtable test-database
+test-sstable: sstable.c tests/test_sstable.c
+	$(CC) $(CFLAGS) -o test_sstable sstable.c tests/test_sstable.c
+	./test_sstable
+
+test: test-skiplist test-memtable test-database test-sstable
 
 test-sanitize:
 	$(CC) $(CFLAGS) $(SANITIZER_FLAGS) -o test_skiplist_san skiplist.c tests/test_skiplist.c
 	$(CC) $(CFLAGS) $(SANITIZER_FLAGS) -o test_memtable_san skiplist.c memtable.c tests/test_memtable.c
 	$(CC) $(CFLAGS) $(SANITIZER_FLAGS) -o test_database_san $(PERSON_A_SOURCES) tests/test_database.c $(MOCK_STORAGE_SOURCES)
+	$(CC) $(CFLAGS) $(SANITIZER_FLAGS) -o test_sstable_san sstable.c tests/test_sstable.c
 	./test_skiplist_san
 	./test_memtable_san
 	./test_database_san
+	./test_sstable_san
 
 # Check explicitly so a missing Person B file produces an actionable message.
 integration:
@@ -44,4 +50,4 @@ integration:
 
 clean:
 	rm -f mini_lsm mini_lsm_real test_skiplist test_memtable test_database \
-		test_skiplist_san test_memtable_san test_database_san
+		test_sstable test_skiplist_san test_memtable_san test_database_san test_sstable_san

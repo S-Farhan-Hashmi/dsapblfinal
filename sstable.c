@@ -1,7 +1,9 @@
 #include "sstable.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 
 /*
@@ -42,11 +44,15 @@ kv_status_t sstable_write(const char *path, const kv_record_t *records, size_t c
 }
 
 kv_status_t sstable_open(const char *path, SSTable **out) {
-    if (!path || path[0] == '\0' || !out) {
+    if (!out) {
         return KV_ERR_INVALID;
     }
 
     *out = NULL;
+    if (!path || path[0] == '\0') {
+        return KV_ERR_INVALID;
+    }
+
     FILE *file = fopen(path, "rb");
     if (!file) {
         return KV_ERR_IO;
@@ -62,6 +68,11 @@ kv_status_t sstable_open(const char *path, SSTable **out) {
 	// file_size obtains the current value of the file position indicator for the stream pointed to by stream. | basically gives the file siz in bytes
     long file_size = ftell(file);
     if (file_size < 0) {
+        (void)fclose(file);
+        return KV_ERR_IO;
+    }
+
+    if ((uintmax_t)file_size > SIZE_MAX) {
         (void)fclose(file);
         return KV_ERR_IO;
     }
@@ -105,10 +116,10 @@ kv_status_t sstable_get(SSTable *sstable, const char *key, char *out_value, kv_l
 	}
 
 	kv_status_t status = KV_OK;
-	bool resolved = false;
 	if (fseek(sstable->file, 0, SEEK_SET) != 0) {
 	    return KV_ERR_IO;
 	}
+	*result = KV_NOT_FOUND;
 
 	for (size_t i = 0; i < sstable->record_count; ++i) {
 	    kv_record_t record;
@@ -118,7 +129,6 @@ kv_status_t sstable_get(SSTable *sstable, const char *key, char *out_value, kv_l
 	        status = ferror(sstable->file) ? KV_ERR_IO : KV_OK;
 	        if (status == KV_OK) {
 	            *result = KV_NOT_FOUND;
-	            resolved = true;
 	        }
 	        break;
 	    }
@@ -131,14 +141,12 @@ kv_status_t sstable_get(SSTable *sstable, const char *key, char *out_value, kv_l
 		// why do we stop here ? cuz if target is lower than the current then we know the keys after current will also be greater than target
 	    if (comparison > 0) {
 	        *result = KV_NOT_FOUND;
-	        resolved = true;
 	        break;
 	    }
 
 		// this condition is when we find target == current
 	    if (record.is_tombstone) {
 	        *result = KV_DELETED;
-	        resolved = true;
 	    } 
 		else {
 			// check if the output value where the value of target key is put is not null 
@@ -155,15 +163,9 @@ kv_status_t sstable_get(SSTable *sstable, const char *key, char *out_value, kv_l
 			// puts the strlen bytes + 1 (null char) from mem area value to mem area out_value
 	        memcpy(out_value, record.value, strlen(record.value) + 1);
 	        *result = KV_FOUND;
-	        resolved = true;
 	    }
 	    break;
 	}
-
-	// i dont think this condition will be ever reached so seems redundant cuz the above for covers all of the cases
-	/*	if (status == KV_OK && !resolved) {
-	    *result = KV_NOT_FOUND;
-	} */
 
 	// sets the file position indicator back to the start so that next time it starts from beginning and not where this call ended 
 	// seems redundant again cuz in the beginning of func it sets to the start of file -> prevents keeping pos indicator at unknown position
@@ -174,11 +176,15 @@ kv_status_t sstable_get(SSTable *sstable, const char *key, char *out_value, kv_l
 }
 
 kv_status_t sstable_iter_open(SSTable *sstable, SSTableIterator **out) {
-    if (!sstable || !sstable->file || !out) {
+    if (!out) {
         return KV_ERR_INVALID;
     }
 
     *out = NULL;
+    if (!sstable || !sstable->file) {
+        return KV_ERR_INVALID;
+    }
+
     SSTableIterator *iterator = malloc(sizeof(*iterator));
     if (!iterator) {
         return KV_ERR_NOMEM;
@@ -200,8 +206,12 @@ bool sstable_iter_next(SSTableIterator *iterator, kv_record_t *out) {
     }
 	
 	// the position from which it has to iterate
+    if (iterator->current_record > SIZE_MAX / sizeof(kv_record_t)) {
+        return false;
+    }
     size_t offset = iterator->current_record * sizeof(kv_record_t);
-    if (fseek(iterator->sstable->file, (long)offset, SEEK_SET) != 0) {
+    if (offset > (size_t)LONG_MAX ||
+        fseek(iterator->sstable->file, (long)offset, SEEK_SET) != 0) {
         return false;
     }
 	
