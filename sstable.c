@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 /*
  * SSTable files contain zero or more consecutive raw kv_record_t objects.
@@ -96,4 +97,76 @@ void sstable_close(SSTable *sstable) {
     }
 	// sstable also has record count other than file just to keep in mind
     free(sstable);
+}
+
+kv_status_t sstable_get(SSTable *sstable, const char *key, char *out_value, kv_lookup_t *result) {
+	if (!sstable || !sstable->file || !key || key[0] == '\0' || strlen(key) >= KV_MAX_KEY_LEN || !result) {
+	    return KV_ERR_INVALID;
+	}
+
+	kv_status_t status = KV_OK;
+	bool resolved = false;
+	if (fseek(sstable->file, 0, SEEK_SET) != 0) {
+	    return KV_ERR_IO;
+	}
+
+	for (size_t i = 0; i < sstable->record_count; ++i) {
+	    kv_record_t record;
+		// A failed read can mean EOF or an I/O error.
+		// EOF means the key was not found among the remaining records.
+	    if (fread(&record, sizeof(record), 1, sstable->file) != 1) {
+	        status = ferror(sstable->file) ? KV_ERR_IO : KV_OK;
+	        if (status == KV_OK) {
+	            *result = KV_NOT_FOUND;
+	            resolved = true;
+	        }
+	        break;
+	    }
+		
+		// so comparison gives -ve if value of current key is less than target key and vice versa for +ve
+	    int comparison = kv_key_cmp(record.key, key);
+	    if (comparison < 0) {
+	        continue;
+	    }
+		// why do we stop here ? cuz if target is lower than the current then we know the keys after current will also be greater than target
+	    if (comparison > 0) {
+	        *result = KV_NOT_FOUND;
+	        resolved = true;
+	        break;
+	    }
+
+		// this condition is when we find target == current
+	    if (record.is_tombstone) {
+	        *result = KV_DELETED;
+	        resolved = true;
+	    } 
+		else {
+			// check if the output value where the value of target key is put is not null 
+			if (!out_value) {
+	            status = KV_ERR_INVALID;
+	            break;
+	        }
+			// scans the initial max value len of the mem area pointer by value till it reaches the null char but memchr returns void , doesnt make sense to me
+	        if (!memchr(record.value, '\0', KV_MAX_VALUE_LEN)) {
+	            status = KV_ERR_INVALID;
+	            break;
+	        }
+			// puts the strlen bytes from mem area value to mem area out_value
+	        memcpy(out_value, record.value, strlen(record.value) + 1);
+	        *result = KV_FOUND;
+	        resolved = true;
+	    }
+	    break;
+	}
+
+	// i dont think this condition will be ever reached so seems redundant cuz the above for covers all of the cases
+	if (status == KV_OK && !resolved) {
+	    *result = KV_NOT_FOUND;
+	}
+
+	// sets the file position indicator back to the start so that next time it starts from beginning and not where this call ended | seems redundant again cuz in the beginning of func it sets to the start of file 
+	if (fseek(sstable->file, 0, SEEK_SET) != 0) {
+	    return KV_ERR_IO;
+	}
+	return status;
 }
