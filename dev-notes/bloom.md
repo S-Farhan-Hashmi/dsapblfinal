@@ -1,4 +1,45 @@
 ## bloom filter theory 
+
+                 bloom_create()
+                       │
+                       ↓
+                [0 0 0 0 0 ...]
+                  Bloom bit array
+                       │
+             ┌─────────┴─────────┐
+             │                   │
+             ↓                   ↓
+        bloom_add()       bloom_may_contain()
+             │                   │
+             └───────┬───────────┘
+                     ↓
+              validate key
+                     ↓
+             bloom_hash_key()
+                     │
+                ┌────┴────┐
+                ↓         ↓
+              hash1     hash2
+                │         │
+                ↓         ↓
+             modulo     modulo
+                │         │
+                ↓         ↓
+             position    step
+                │         │
+                └────┬────┘
+                     ↓
+           bloom_next_position()
+                     │
+              repeat k times
+                     │
+              ┌──────┴──────┐
+              ↓             ↓
+         set the bit    check the bit
+              │             │
+              ↓             ↓
+           ADD result    MAYBE/ABSENT
+
 ### procedure
 - basically you have an array of bits 
 - each key is hashed to give a certain set of probe bits 
@@ -9,11 +50,17 @@
 - the target key is hashed and its probe bit positions are checked in the bit array, if all of them are 1 then it might contain the target key 
 - but if even one position is 0, it is 100% guaranteed tht this target does not exist in this sstable 
 
-### now hashing technique and effect of false positive rate with number of keys
+### effect of false positive rate with number of keys
 - the lower the fp rate -> the more bits you have to store -> the more the memory used
 - the higher the number of keys to store  -> the higher the fp rate (for a constant bit array size) 
 - there are some mathematical formulas which do this shit (yet to look into) 
-- hashing technique not yet looked into  
+
+### hashing 
+- hash1 and hash2 are two deterministic numbers generated from the same key using two different hash processes. 
+- so basically the same key used gives us the same hashes every time	
+- the hashes are further mixed up using the mix hash function and it gives out first and second 
+- these two values are used as  starting position and the step size respectively | the step size cant be 0 or else the probe bits would all be same
+- 
 
 ## Code 
 
