@@ -150,6 +150,9 @@ kv_status_t bloom_create(size_t expected_items, double false_positive_rate, Bloo
 	// since the bit array is done in char which uses byte we convert the bits to byte and add an extra if the division gives out a remainder 
     size_t byte_count = bit_count / CHAR_BIT;
     if (bit_count % CHAR_BIT != 0) {
+        if (byte_count == SIZE_MAX) {
+            return KV_ERR_INVALID;
+        }
         ++byte_count;
     }
     if (byte_count == 0) {
