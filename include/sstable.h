@@ -9,6 +9,7 @@ typedef struct SSTableIterator SSTableIterator;
 kv_status_t sstable_write(const char *path, const kv_record_t *records, size_t count);
 kv_status_t sstable_open(const char *path, SSTable **out);
 void sstable_close(SSTable *sstable);
+size_t sstable_record_count(const SSTable *sstable);
 kv_status_t sstable_get(SSTable *sstable, const char *key, char *out_value,
                         kv_lookup_t *result);
 

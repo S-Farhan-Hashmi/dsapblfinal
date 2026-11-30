@@ -53,7 +53,7 @@ make
 
 The standalone CLI uses the real Storage implementation and persists SSTables under `./data`. Storage starts a deterministic compaction after more than four SSTables are present.
 
-The CLI uses `./data` as the storage label and a MemTable capacity of 3. The fake ignores the directory path. Closing the database does not implicitly flush remaining MemTable records.
+The CLI uses `./data` as the storage label and a MemTable capacity of 4. Closing the database does not implicitly flush remaining MemTable records. `SHOW MEMTABLE`, `SHOW SKIPLIST`, and `SHOW SSTABLES` provide read-only views for demonstrations.
 
 ## Tests
 

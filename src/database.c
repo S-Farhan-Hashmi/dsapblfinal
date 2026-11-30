@@ -77,3 +77,46 @@ kv_status_t database_get(Database *db, const char *key, char *out_value, kv_look
     *result = lookup;
     return KV_OK;
 }
+
+size_t database_memtable_count(const Database *db) {
+    return db ? memtable_count(db->memtable) : 0;
+}
+
+kv_status_t database_show_memtable(const Database *db, FILE *out) {
+    if (!db || !out) return KV_ERR_INVALID;
+    size_t count = memtable_count(db->memtable);
+    fprintf(out, "MemTable:\n--------------------\n");
+    if (count == 0) {
+        fputs("Empty.\n", out);
+    } else {
+        if (count > SIZE_MAX / sizeof(kv_record_t)) return KV_ERR_NOMEM;
+        kv_record_t *records = malloc(count * sizeof(*records));
+        if (!records) return KV_ERR_NOMEM;
+        size_t exported = 0;
+        kv_status_t status = memtable_export(db->memtable, records, count, &exported);
+        if (status != KV_OK || exported != count) {
+            free(records);
+            return status != KV_OK ? status : KV_ERR_INVALID;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (records[i].is_tombstone)
+                fprintf(out, "%s -> <deleted>\n", records[i].key);
+            else
+                fprintf(out, "%s -> %s\n", records[i].key, records[i].value);
+        }
+        free(records);
+    }
+    fprintf(out, "Records: %zu / %zu\n--------------------\n",
+            count, memtable_capacity(db->memtable));
+    return ferror(out) ? KV_ERR_IO : KV_OK;
+}
+
+kv_status_t database_show_skiplist(const Database *db, FILE *out) {
+    if (!db || !out) return KV_ERR_INVALID;
+    return memtable_show_skiplist(db->memtable, out);
+}
+
+kv_status_t database_show_sstables(const Database *db, FILE *out) {
+    if (!db || !out) return KV_ERR_INVALID;
+    return storage_show_sstables(db->storage, out);
+}

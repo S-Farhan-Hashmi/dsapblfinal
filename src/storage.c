@@ -302,6 +302,7 @@ static kv_status_t storage_compact_all(Storage *storage) {
         storage->table_count == 0) {
         return KV_OK;
     }
+	printf("Compacting %zu SSTables \n",storage->table_count);
     if (storage->next_generation == SIZE_MAX) {
         return KV_ERR_IO;
     }
@@ -729,4 +730,21 @@ kv_status_t storage_get(Storage *storage,
     }
 
     return KV_OK;
+}
+
+kv_status_t storage_show_sstables(const Storage *storage, FILE *out) {
+    if (!storage || !out) return KV_ERR_INVALID;
+    if (storage->table_count == 0) {
+        fputs("No SSTables registered.\n", out);
+        return ferror(out) ? KV_ERR_IO : KV_OK;
+    }
+
+    fputs("SSTables:\n", out);
+    for (size_t i = 0; i < storage->table_count; ++i) {
+        const StorageTableEntry *entry = &storage->tables[i];
+        fprintf(out, "Generation %zu | Records: %zu | Path: %s\n",
+                entry->generation, sstable_record_count(entry->sstable),
+                entry->path);
+    }
+    return ferror(out) ? KV_ERR_IO : KV_OK;
 }

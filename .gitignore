@@ -1,0 +1,15 @@
+# Build artifacts
+mini_lsm
+mini_lsm_real
+test_bloom
+test_compaction
+test_database
+test_database_storage
+test_heap
+test_memtable
+test_skiplist
+test_sstable
+test_storage
+
+# Runtime data
+data/

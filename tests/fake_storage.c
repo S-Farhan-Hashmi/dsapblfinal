@@ -1,6 +1,7 @@
 #include "fake_storage.h"
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -56,4 +57,10 @@ kv_status_t storage_get(Storage *s, const char *key, char *out_value, kv_lookup_
     memcpy(out_value, s->records[lo].value, strlen(s->records[lo].value) + 1);
     *result = KV_FOUND;
     return KV_OK;
+}
+
+kv_status_t storage_show_sstables(const Storage *s, FILE *out) {
+    if (!s || !out) return KV_ERR_INVALID;
+    fputs("No SSTables registered.\n", out);
+    return ferror(out) ? KV_ERR_IO : KV_OK;
 }

@@ -2,6 +2,7 @@
 
 #include <stdlib.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #define SKIPLIST_MAX_LEVEL 16
@@ -113,4 +114,21 @@ size_t skiplist_to_array(const SkipList *sl, kv_record_t *out, size_t cap) {
     size_t copied = 0;
     for (SkipNode *node = sl->head->forward[0]; node && copied < cap; node = node->forward[0]) out[copied++] = node->record;
     return copied;
+}
+
+kv_status_t skiplist_show(const SkipList *sl, FILE *out) {
+    if (!out) return KV_ERR_INVALID;
+    if (!sl || sl->count == 0) {
+        fputs("Skip List is empty.\n", out);
+        return ferror(out) ? KV_ERR_IO : KV_OK;
+    }
+
+    fputs("Skip List:\n", out);
+    for (size_t level = sl->level; level-- > 0;) {
+        fprintf(out, "Level %zu: HEAD", level);
+        for (SkipNode *node = sl->head->forward[level]; node; node = node->forward[level])
+            fprintf(out, " -> %s", node->record.key);
+        fputc('\n', out);
+    }
+    return ferror(out) ? KV_ERR_IO : KV_OK;
 }

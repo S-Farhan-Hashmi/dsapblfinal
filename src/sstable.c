@@ -110,6 +110,10 @@ void sstable_close(SSTable *sstable) {
     free(sstable);
 }
 
+size_t sstable_record_count(const SSTable *sstable) {
+    return sstable ? sstable->record_count : 0;
+}
+
 kv_status_t sstable_get(SSTable *sstable, const char *key, char *out_value, kv_lookup_t *result) {
 	if (!sstable || !sstable->file || !key || key[0] == '\0' || strlen(key) >= KV_MAX_KEY_LEN || !result) {
 	    return KV_ERR_INVALID;

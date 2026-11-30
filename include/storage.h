@@ -3,6 +3,8 @@
 
 #include "kv_types.h"
 
+#include <stdio.h>
+
 typedef struct Storage Storage;
 
 // open the storage and fill it with array of sstables from the directory and correspondingly build the bloom filters for each sstable
@@ -16,5 +18,6 @@ kv_status_t storage_flush(Storage *s, const kv_record_t *records, size_t count);
 
 // checks sstable from newest to oldest and uses bloom filters to search for a particular key
 kv_status_t storage_get(Storage *s, const char *key, char *out_value, kv_lookup_t *result);
+kv_status_t storage_show_sstables(const Storage *s, FILE *out);
 
 #endif

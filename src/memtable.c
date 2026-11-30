@@ -38,6 +38,7 @@ kv_status_t memtable_get(const MemTable *m, const char *key, char *out_value, kv
 }
 
 size_t memtable_count(const MemTable *m) { return m ? skiplist_count(m->list) : 0; }
+size_t memtable_capacity(const MemTable *m) { return m ? m->max_entries : 0; }
 bool memtable_is_full(const MemTable *m) { return m && memtable_count(m) >= m->max_entries; }
 
 kv_status_t memtable_export(const MemTable *m, kv_record_t *out, size_t out_cap, size_t *out_count) {
@@ -50,6 +51,11 @@ kv_status_t memtable_export(const MemTable *m, kv_record_t *out, size_t out_cap,
     if (copied != count) return KV_ERR_INVALID;
     *out_count = copied;
     return KV_OK;
+}
+
+kv_status_t memtable_show_skiplist(const MemTable *m, FILE *out) {
+    if (!m || !out) return KV_ERR_INVALID;
+    return skiplist_show(m->list, out);
 }
 
 void memtable_clear(MemTable *m) { if (m) skiplist_clear(m->list); }
