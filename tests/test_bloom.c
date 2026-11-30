@@ -1,4 +1,4 @@
-#include "../bloom.h"
+#include "bloom.h"
 
 #include <assert.h>
 #include <float.h>
