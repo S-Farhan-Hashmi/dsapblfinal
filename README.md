@@ -27,6 +27,8 @@ The MemTable wraps the Skip List and stores one record per distinct key. Databas
 - `database.h` / `database.c`: PUT, GET, DELETE, manual and threshold-triggered flush, and storage coordination.
 - `kv_types.h`: shared status, lookup, and record definitions.
 - `storage.h`: shared opaque storage API; Person A uses only these functions.
+- `heap.h` / `heap.c`: opaque priority queue used by k-way compaction merging.
+- `compaction.h` / `compaction.c`: merges SSTables and resolves duplicate keys and tombstones.
 - `main.c`: simple whitespace-token CLI.
 - `tests/`: assertions for the Skip List, MemTable, database, and a test-only fake storage implementation.
 - `Makefile`: mock-backed demo and test targets, sanitizer target, and real-storage integration target.
@@ -49,7 +51,7 @@ make
 ./mini_lsm
 ```
 
-The standalone CLI uses `tests/fake_storage.c`. It explicitly identifies this mode at startup. Fake storage is in-memory only: it copies records, supports replacement across multiple flushes, and does not persist across process restarts or implement SSTables, Bloom Filters, heaps, or compaction.
+The standalone CLI uses the real Storage implementation and persists SSTables under `./data`. Storage starts a deterministic compaction after more than four SSTables are present.
 
 The CLI uses `./data` as the storage label and a MemTable capacity of 3. The fake ignores the directory path. Closing the database does not implicitly flush remaining MemTable records.
 
@@ -59,6 +61,9 @@ The CLI uses `./data` as the storage label and a MemTable capacity of 3. The fak
 make test-skiplist
 make test-memtable
 make test-database
+make test-heap
+make test-compaction
+make test-storage
 make test
 ```
 
@@ -69,6 +74,14 @@ An optional AddressSanitizer and UndefinedBehaviorSanitizer run is available whe
 ```sh
 make test-sanitize
 ```
+
+## Benchmarks
+
+```sh
+make benchmark
+```
+
+The benchmark reports baseline GET latency for one SSTable and four SSTables. Compaction is conservative: tombstones are preserved, and the implementation does not provide advanced indexing or production-grade crash recovery.
 
 ## Independent development and integration
 

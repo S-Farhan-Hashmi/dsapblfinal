@@ -302,6 +302,88 @@ static void test_failed_flush_cleanup(void) {
     remove_test_directory(directory);
 }
 
+static void test_automatic_compaction(void) {
+    char directory[64];
+    make_test_directory(directory);
+
+    Storage *storage = NULL;
+    assert(storage_open(directory, &storage) == KV_OK);
+    for (size_t i = 0; i < 5; ++i) {
+        char key[16];
+        char value[16];
+        snprintf(key, sizeof(key), "key%zu", i == 1 ? 0 : i);
+        snprintf(value, sizeof(value), "value%zu", i);
+        kv_record_t record =
+            make_record(key, value, i == 1);
+        assert(storage_flush(storage, &record, 1) == KV_OK);
+    }
+
+    assert(count_sstable_files(directory) == 1);
+    assert(count_temporary_files(directory) == 0);
+    kv_lookup_t result = KV_NOT_FOUND;
+    assert(storage_get(storage, "key0", NULL, &result) == KV_OK);
+    assert(result == KV_DELETED);
+    for (size_t i = 2; i < 5; ++i) {
+        char key[16];
+        char value[16];
+        snprintf(key, sizeof(key), "key%zu", i);
+        snprintf(value, sizeof(value), "value%zu", i);
+        assert_value(storage, key, value);
+    }
+
+    storage_close(storage);
+    assert(storage_open(directory, &storage) == KV_OK);
+    assert_value(storage, "key4", "value4");
+    result = KV_NOT_FOUND;
+    assert(storage_get(storage, "key0", NULL, &result) == KV_OK);
+    assert(result == KV_DELETED);
+    storage_close(storage);
+    remove_test_directory(directory);
+}
+
+static void test_flush_succeeds_when_automatic_compaction_fails(void) {
+    char directory[64];
+    make_test_directory(directory);
+
+    Storage *storage = NULL;
+    assert(storage_open(directory, &storage) == KV_OK);
+    for (size_t i = 0; i < 4; ++i) {
+        char key[16];
+        char value[16];
+        snprintf(key, sizeof(key), "key%zu", i);
+        snprintf(value, sizeof(value), "value%zu", i);
+        kv_record_t record = make_record(key, value, false);
+        assert(storage_flush(storage, &record, 1) == KV_OK);
+    }
+
+    char blocker_path[512];
+    int length = snprintf(blocker_path, sizeof(blocker_path),
+                          "%s/sstable-%020zu.sst", directory, (size_t)5);
+    assert(length >= 0 && (size_t)length < sizeof(blocker_path));
+    FILE *blocker = fopen(blocker_path, "wb");
+    assert(blocker != NULL);
+    assert(fclose(blocker) == 0);
+
+    kv_record_t fifth = make_record("key4", "value4", false);
+    assert(storage_flush(storage, &fifth, 1) == KV_OK);
+    assert(count_temporary_files(directory) == 0);
+    assert(count_sstable_files(directory) == 6);
+    for (size_t i = 0; i < 5; ++i) {
+        char key[16];
+        char value[16];
+        snprintf(key, sizeof(key), "key%zu", i);
+        snprintf(value, sizeof(value), "value%zu", i);
+        assert_value(storage, key, value);
+    }
+
+    assert(unlink(blocker_path) == 0);
+    storage_close(storage);
+    assert(storage_open(directory, &storage) == KV_OK);
+    assert_value(storage, "key4", "value4");
+    storage_close(storage);
+    remove_test_directory(directory);
+}
+
 int main(void) {
     test_basic_flush_get_and_missing_key();
     test_newest_value_wins();
@@ -312,6 +394,8 @@ int main(void) {
     test_invalid_arguments();
     test_malformed_sstable_recovery();
     test_failed_flush_cleanup();
+    test_automatic_compaction();
+    test_flush_succeeds_when_automatic_compaction_fails();
     storage_close(NULL);
 
     puts("Storage tests passed");

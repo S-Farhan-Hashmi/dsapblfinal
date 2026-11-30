@@ -3,6 +3,7 @@
 #include "storage.h"
 #include "sstable.h"
 #include "bloom.h"
+#include "compaction.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -17,6 +18,7 @@
 #define SSTABLE_FILENAME_FORMAT "sstable-%020zu.sst"
 #define STORAGE_INITIAL_TABLE_CAPACITY 4
 #define STORAGE_BLOOM_FALSE_POSITIVE_RATE 0.01
+#define STORAGE_COMPACTION_THRESHOLD 4
 
 typedef struct StorageTableEntry {
     char *path;
@@ -292,6 +294,147 @@ static kv_status_t storage_rebuild_bloom(SSTable *sstable, BloomFilter **out_fil
     return KV_OK;
 }
 
+static kv_status_t storage_compact_all(Storage *storage) {
+    if (!storage) {
+        return KV_ERR_INVALID;
+    }
+    if (storage->table_count <= STORAGE_COMPACTION_THRESHOLD ||
+        storage->table_count == 0) {
+        return KV_OK;
+    }
+    if (storage->next_generation == SIZE_MAX) {
+        return KV_ERR_IO;
+    }
+    if (storage->table_count > SIZE_MAX / sizeof(CompactionInput)) {
+        return KV_ERR_NOMEM;
+    }
+
+    CompactionInput *inputs =
+        malloc(storage->table_count * sizeof(*inputs));
+    if (!inputs) {
+        return KV_ERR_NOMEM;
+    }
+    for (size_t i = 0; i < storage->table_count; ++i) {
+        inputs[i].sstable = storage->tables[i].sstable;
+        inputs[i].generation = storage->tables[i].generation;
+    }
+
+    size_t generation = storage->next_generation;
+    char *temporary_path =
+        storage_build_temporary_path(storage->directory_path, generation);
+    char *final_path =
+        storage_build_sstable_path(storage->directory_path, generation);
+    if (!temporary_path || !final_path) {
+        free(inputs);
+        free(temporary_path);
+        free(final_path);
+        return KV_ERR_NOMEM;
+    }
+
+    kv_status_t status = KV_OK;
+    int temporary_fd = mkstemp(temporary_path);
+    if (temporary_fd < 0) {
+        status = KV_ERR_IO;
+        goto cleanup;
+    }
+    if (close(temporary_fd) != 0) {
+        status = KV_ERR_IO;
+        goto cleanup;
+    }
+
+    status = compaction_merge(inputs, storage->table_count,
+                              temporary_path);
+    if (status != KV_OK) {
+        goto cleanup;
+    }
+
+    SSTable *temporary_table = NULL;
+    status = sstable_open(temporary_path, &temporary_table);
+    if (status != KV_OK) {
+        goto cleanup;
+    }
+    BloomFilter *temporary_bloom = NULL;
+    status = storage_rebuild_bloom(temporary_table, &temporary_bloom);
+    sstable_close(temporary_table);
+    if (status != KV_OK) {
+        bloom_destroy(temporary_bloom);
+        goto cleanup;
+    }
+    bloom_destroy(temporary_bloom);
+
+    struct stat final_file_info;
+    if (lstat(final_path, &final_file_info) == 0 || errno != ENOENT) {
+        status = KV_ERR_IO;
+        goto cleanup;
+    }
+    if (rename(temporary_path, final_path) != 0) {
+        status = KV_ERR_IO;
+        goto cleanup;
+    }
+
+    StorageTableEntry replacement = {0};
+    replacement.path = final_path;
+    replacement.generation = generation;
+    status = sstable_open(replacement.path, &replacement.sstable);
+    if (status != KV_OK) {
+        if (unlink(final_path) != 0 && errno != ENOENT) {
+            status = KV_ERR_IO;
+        }
+        storage_release_table_entry(&replacement);
+        final_path = NULL;
+        goto cleanup;
+    }
+    status =
+        storage_rebuild_bloom(replacement.sstable, &replacement.bloom);
+    if (status != KV_OK) {
+        if (unlink(final_path) != 0 && errno != ENOENT) {
+            status = KV_ERR_IO;
+        }
+        storage_release_table_entry(&replacement);
+        final_path = NULL;
+        goto cleanup;
+    }
+
+    status = storage_grow_tables(storage, storage->table_count + 1);
+    if (status != KV_OK) {
+        if (unlink(final_path) != 0 && errno != ENOENT) {
+            status = KV_ERR_IO;
+        }
+        storage_release_table_entry(&replacement);
+        final_path = NULL;
+        goto cleanup;
+    }
+
+    final_path = NULL;
+
+    bool deletion_error = false;
+    for (size_t i = 0; i < storage->table_count; ++i) {
+        char *old_path = storage->tables[i].path;
+        if (old_path && unlink(old_path) != 0 && errno != ENOENT) {
+            deletion_error = true;
+        }
+        storage_release_table_entry(&storage->tables[i]);
+    }
+
+    storage->tables[0] = replacement;
+    storage->table_count = 1;
+    ++storage->next_generation;
+    status = deletion_error ? KV_ERR_IO : KV_OK;
+
+cleanup:
+    free(inputs);
+    if (final_path) {
+        free(final_path);
+    }
+    if (temporary_path) {
+        if (unlink(temporary_path) != 0 && errno != ENOENT && status == KV_OK) {
+            status = KV_ERR_IO;
+        }
+        free(temporary_path);
+    }
+    return status;
+}
+
 // this is one of the main function declared in storage.h which opens the storage to the database.c 
 kv_status_t storage_open(const char *dir_path, Storage **out) {
     if (!out) {
@@ -530,6 +673,7 @@ kv_status_t storage_flush(Storage *storage,
     storage->tables[storage->table_count++] = entry;
     ++storage->next_generation;
     free(temporary_path);
+    (void)storage_compact_all(storage);
     return KV_OK;
 
 cleanup:
