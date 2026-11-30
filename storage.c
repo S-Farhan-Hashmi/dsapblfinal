@@ -2,13 +2,18 @@
 #include "sstable.h"
 #include "bloom.h"
 
+#include <dirent.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #define SSTABLE_FILENAME_FORMAT "sstable-%020zu.sst"
 #define STORAGE_INITIAL_TABLE_CAPACITY 4
+#define STORAGE_BLOOM_FALSE_POSITIVE_RATE 0.01
 
 typedef struct StorageTableEntry {
     char *path;
@@ -25,7 +30,8 @@ struct Storage {
     size_t next_generation;
 };
 
-static __attribute__((unused)) char *storage_build_sstable_path(const char *directory_path, size_t generation) {
+static char *storage_build_sstable_path(const char *directory_path,
+                                        size_t generation) {
 
 	if (!directory_path || directory_path[0] == '\0') {
         return NULL;
@@ -63,7 +69,7 @@ static __attribute__((unused)) char *storage_build_sstable_path(const char *dire
     return path;
 }
 
-static __attribute__((unused)) kv_status_t storage_grow_tables(Storage *storage,size_t required_capacity) {
+static kv_status_t storage_grow_tables(Storage *storage, size_t required_capacity) {
 
 	if (!storage) return KV_ERR_INVALID;
     if (required_capacity <= storage->table_capacity) return KV_OK;
@@ -103,7 +109,7 @@ static __attribute__((unused)) kv_status_t storage_grow_tables(Storage *storage,
     return KV_OK;
 }
 
-static __attribute__((unused)) void storage_release_table_entry(StorageTableEntry *entry) {
+static void storage_release_table_entry(StorageTableEntry *entry) {
     if (!entry) {
         return;
     }
@@ -113,4 +119,274 @@ static __attribute__((unused)) void storage_release_table_entry(StorageTableEntr
     bloom_destroy(entry->bloom);
     // Clear the entry after releasing its owned resources so it no longer contains stale pointers or metadata.
 	memset(entry, 0, sizeof(*entry));
+}
+
+static kv_status_t storage_parse_generation(const char *filename, size_t *generation, bool *matches) {
+
+	static const char prefix[] = "sstable-";
+    static const char suffix[] = ".sst";
+    const size_t digit_count = 20;
+
+    if (!filename || !generation || !matches) {
+        return KV_ERR_INVALID;
+    }
+    *matches = false;
+    if (strlen(filename) != sizeof(prefix) - 1 + digit_count + sizeof(suffix) - 1 ||
+		memcmp(filename, prefix, sizeof(prefix) - 1) != 0 ||
+        memcmp(filename + sizeof(prefix) - 1 + digit_count, suffix,sizeof(suffix)) != 0) {
+
+		return KV_OK;
+    }
+
+    const char *digits = filename + sizeof(prefix) - 1;
+    for (size_t i = 0; i < digit_count; ++i) {
+        if (digits[i] < '0' || digits[i] > '9') {
+            return KV_OK;
+        }
+    }
+    *matches = true;
+
+    size_t value = 0;
+    for (size_t i = 0; i < digit_count; ++i) {
+        size_t digit = (size_t)(digits[i] - '0');
+        if (value > (SIZE_MAX - digit) / 10) {
+            return KV_ERR_IO;
+        }
+        value = value * 10 + digit;
+    }
+
+    char canonical_name[33];
+    int written = snprintf(canonical_name, sizeof(canonical_name), SSTABLE_FILENAME_FORMAT, value);
+    if (written < 0 || (size_t)written >= sizeof(canonical_name) || strcmp(filename, canonical_name) != 0) {
+        return KV_ERR_IO;
+    }
+
+    *generation = value;
+    return KV_OK;
+}
+
+static int storage_compare_entries(const void *left, const void *right) {
+    const StorageTableEntry *left_entry = left;
+    const StorageTableEntry *right_entry = right;
+
+    if (left_entry->generation < right_entry->generation) {
+        return -1;
+    }
+    if (left_entry->generation > right_entry->generation) {
+        return 1;
+    }
+    return 0;
+}
+
+// this function is used to rebuild the bloom filter for the sstable once it is taken from disk
+static kv_status_t storage_rebuild_bloom(SSTable *sstable, BloomFilter **out_filter) {
+    if (!sstable || !out_filter) {
+        return KV_ERR_INVALID;
+    }
+    *out_filter = NULL;
+
+    SSTableIterator *iterator = NULL;
+    kv_status_t status = sstable_iter_open(sstable, &iterator);
+    if (status != KV_OK) {
+        return status;
+    }
+
+    size_t record_count = 0;
+    kv_record_t record;
+    while (sstable_iter_next(iterator, &record)) {
+        if (record_count == SIZE_MAX) {
+            sstable_iter_close(iterator);
+            return KV_ERR_IO;
+        }
+        ++record_count;
+    }
+    sstable_iter_close(iterator);
+
+    /* bloom_create rejects zero; an empty table needs no inserted keys. */
+    size_t expected_items = record_count ? record_count : 1;
+    BloomFilter *filter = NULL;
+    status = bloom_create(expected_items,
+                          STORAGE_BLOOM_FALSE_POSITIVE_RATE, &filter);
+    if (status != KV_OK) {
+        return status;
+    }
+
+    iterator = NULL;
+    status = sstable_iter_open(sstable, &iterator);
+    if (status != KV_OK) {
+        bloom_destroy(filter);
+        return status;
+    }
+
+    size_t inserted_count = 0;
+    while (sstable_iter_next(iterator, &record)) {
+        status = bloom_add(filter, record.key);
+        if (status != KV_OK) {
+            sstable_iter_close(iterator);
+            bloom_destroy(filter);
+            return status;
+        }
+        if (inserted_count == SIZE_MAX) {
+            sstable_iter_close(iterator);
+            bloom_destroy(filter);
+            return KV_ERR_IO;
+        }
+        ++inserted_count;
+    }
+    sstable_iter_close(iterator);
+
+    if (inserted_count != record_count) {
+        bloom_destroy(filter);
+        return KV_ERR_IO;
+    }
+
+    *out_filter = filter;
+    return KV_OK;
+}
+
+// this is one of the main function declared in storage.h which opens the storage to the database.c 
+kv_status_t storage_open(const char *dir_path, Storage **out) {
+    if (!out) {
+        return KV_ERR_INVALID;
+    }
+    *out = NULL;
+
+    if (!dir_path || dir_path[0] == '\0') {
+        return KV_ERR_INVALID;
+    }
+
+    if (mkdir(dir_path, 0777) != 0) {
+        if (errno != EEXIST) {
+            return KV_ERR_IO;
+        }
+        struct stat directory_info;
+        if (stat(dir_path, &directory_info) != 0 ||
+            !S_ISDIR(directory_info.st_mode)) {
+            return KV_ERR_IO;
+        }
+    }
+
+    Storage *storage = calloc(1, sizeof(*storage));
+    if (!storage) {
+        return KV_ERR_NOMEM;
+    }
+
+    size_t directory_length = strlen(dir_path);
+    if (directory_length == SIZE_MAX) {
+        free(storage);
+        return KV_ERR_NOMEM;
+    }
+    storage->directory_path = malloc(directory_length + 1);
+    if (!storage->directory_path) {
+        free(storage);
+        return KV_ERR_NOMEM;
+    }
+    memcpy(storage->directory_path, dir_path, directory_length + 1);
+
+    DIR *directory = opendir(dir_path);
+    if (!directory) {
+        storage_close(storage);
+        return KV_ERR_IO;
+    }
+
+    bool has_generation = false;
+    size_t maximum_generation = 0;
+    kv_status_t status = KV_OK;
+
+    for (;;) {
+        errno = 0;
+		// readdir reads one directory entry at a time from a directory opened using opendir().
+        struct dirent *directory_entry = readdir(directory);
+        if (!directory_entry) {
+            if (errno != 0) {
+                status = KV_ERR_IO;
+            }
+            break;
+        }
+
+        size_t generation;
+        bool matches;
+		// matches is basically a yes/no answer from storage_parse_generation() to the question of if the filename looks like the sstable filename
+        status = storage_parse_generation(directory_entry->d_name, &generation, &matches);
+        if (status != KV_OK) {
+            break;
+        }
+        if (!matches) {
+            continue;
+        }
+
+        StorageTableEntry recovered = {0};
+        recovered.generation = generation;
+        recovered.path = storage_build_sstable_path(dir_path, generation);
+        if (!recovered.path) {
+            status = KV_ERR_NOMEM;
+            storage_release_table_entry(&recovered);
+            break;
+        }
+
+        status = sstable_open(recovered.path, &recovered.sstable);
+        if (status != KV_OK) {
+            storage_release_table_entry(&recovered);
+            break;
+        }
+
+        status = storage_rebuild_bloom(recovered.sstable, &recovered.bloom);
+        if (status != KV_OK) {
+            storage_release_table_entry(&recovered);
+            break;
+        }
+
+        if (storage->table_count == SIZE_MAX) {
+            storage_release_table_entry(&recovered);
+            status = KV_ERR_NOMEM;
+            break;
+        }
+        status = storage_grow_tables(storage, storage->table_count + 1);
+        if (status != KV_OK) {
+            storage_release_table_entry(&recovered);
+            break;
+        }
+		// grow tables only increases the size of table to make sure to hold one more table using realloc and now we put the new sstable in tht place 
+        storage->tables[storage->table_count++] = recovered;
+        // has generation : This tracks whether we found at least one valid SSTable during recovery.
+		if (!has_generation || generation > maximum_generation) {
+            maximum_generation = generation;
+            has_generation = true;
+        }
+    }
+
+    if (closedir(directory) != 0 && status == KV_OK) {
+        status = KV_ERR_IO;
+    }
+    if (status != KV_OK) {
+        storage_close(storage);
+        return status;
+    }
+	// This is about what generation number the next newly-created SSTable should get.
+    if (has_generation) {
+        if (maximum_generation == SIZE_MAX) {
+            storage_close(storage);
+            return KV_ERR_IO;
+        }
+        storage->next_generation = maximum_generation + 1;
+    }
+	//qsort : quick sort (more precisely, the C standard library's generic sorting function).
+    if (storage->table_count > 1) {
+        qsort(storage->tables, storage->table_count, sizeof(*storage->tables), storage_compare_entries);
+    }
+    *out = storage;
+    return KV_OK;
+}
+
+void storage_close(Storage *storage) {
+    if (!storage) {
+        return;
+    }
+
+    for (size_t i = 0; i < storage->table_count; ++i) {
+        storage_release_table_entry(&storage->tables[i]);
+    }
+    free(storage->tables);
+    free(storage->directory_path);
+    free(storage);
 }
