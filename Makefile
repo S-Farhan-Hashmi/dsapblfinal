@@ -6,7 +6,7 @@ PERSON_A_SOURCES = skiplist.c memtable.c database.c
 MOCK_STORAGE_SOURCES = tests/fake_storage.c
 REAL_STORAGE_SOURCES = storage.c sstable.c bloom.c heap.c compaction.c
 
-.PHONY: all test test-skiplist test-memtable test-database test-sstable test-sanitize integration clean
+.PHONY: all test test-skiplist test-memtable test-database test-sstable test-bloom test-storage test-bloom-sanitize test-sanitize integration clean
 all: mini_lsm
 
 # Standalone demonstration uses the test-only in-memory storage substitute.
@@ -29,9 +29,21 @@ test-sstable: sstable.c tests/test_sstable.c
 	$(CC) $(CFLAGS) -o test_sstable sstable.c tests/test_sstable.c
 	./test_sstable
 
-test: test-skiplist test-memtable test-database test-sstable
+test-bloom: tests/test_bloom.c bloom.c bloom.h kv_types.h
+	$(CC) $(CFLAGS) -o test_bloom bloom.c tests/test_bloom.c -lm
+	./test_bloom
 
-test-sanitize:
+test-storage: storage.c sstable.c bloom.c tests/test_storage.c
+	$(CC) $(CFLAGS) -o test_storage storage.c sstable.c bloom.c tests/test_storage.c -lm
+	./test_storage
+
+test: test-skiplist test-memtable test-database test-sstable test-bloom test-storage
+
+test-bloom-sanitize:
+	$(CC) $(CFLAGS) $(SANITIZER_FLAGS) -o test_bloom_san bloom.c tests/test_bloom.c -lm
+	./test_bloom_san
+
+test-sanitize: test-bloom-sanitize
 	$(CC) $(CFLAGS) $(SANITIZER_FLAGS) -o test_skiplist_san skiplist.c tests/test_skiplist.c
 	$(CC) $(CFLAGS) $(SANITIZER_FLAGS) -o test_memtable_san skiplist.c memtable.c tests/test_memtable.c
 	$(CC) $(CFLAGS) $(SANITIZER_FLAGS) -o test_database_san $(PERSON_A_SOURCES) tests/test_database.c $(MOCK_STORAGE_SOURCES)
@@ -50,4 +62,5 @@ integration:
 
 clean:
 	rm -f mini_lsm mini_lsm_real test_skiplist test_memtable test_database \
-		test_sstable test_skiplist_san test_memtable_san test_database_san test_sstable_san
+		test_sstable test_bloom test_storage test_skiplist_san test_memtable_san test_database_san \
+		test_sstable_san test_bloom_san
