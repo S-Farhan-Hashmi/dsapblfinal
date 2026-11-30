@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "storage.h"
 #include "sstable.h"
 #include "bloom.h"
@@ -10,6 +12,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #define SSTABLE_FILENAME_FORMAT "sstable-%020zu.sst"
 #define STORAGE_INITIAL_TABLE_CAPACITY 4
@@ -62,6 +65,51 @@ static char *storage_build_sstable_path(const char *directory_path,
     if (!path) return NULL;
 
     int written = snprintf(path, path_length + 1, "%s%s%s",directory_path, separator, filename);
+    if (written < 0 || (size_t)written != path_length) {
+        free(path);
+        return NULL;
+    }
+    return path;
+}
+
+static char *storage_build_temporary_path(const char *directory_path,
+                                          size_t generation) {
+    if (!directory_path || directory_path[0] == '\0') {
+        return NULL;
+    }
+
+    char filename[64];
+    int filename_length =
+        snprintf(filename, sizeof(filename),
+                 "sstable-%020zu.sst.tmp.XXXXXX", generation);
+    if (filename_length < 0 ||
+        (size_t)filename_length >= sizeof(filename)) {
+        return NULL;
+    }
+
+    size_t directory_length = strlen(directory_path);
+    if (directory_length == SIZE_MAX) {
+        return NULL;
+    }
+
+    const char *separator =
+        directory_path[directory_length - 1] == '/' ? "" : "/";
+    size_t separator_length = strlen(separator);
+    if (directory_length > SIZE_MAX - separator_length ||
+        directory_length + separator_length >
+            SIZE_MAX - (size_t)filename_length - 1) {
+        return NULL;
+    }
+
+    size_t path_length = directory_length + separator_length +
+                         (size_t)filename_length;
+    char *path = malloc(path_length + 1);
+    if (!path) {
+        return NULL;
+    }
+
+    int written = snprintf(path, path_length + 1, "%s%s%s",
+                           directory_path, separator, filename);
     if (written < 0 || (size_t)written != path_length) {
         free(path);
         return NULL;
@@ -389,4 +437,152 @@ void storage_close(Storage *storage) {
     free(storage->tables);
     free(storage->directory_path);
     free(storage);
+}
+
+kv_status_t storage_flush(Storage *storage,
+                          const kv_record_t *records,
+                          size_t count) {
+    if (!storage) {
+        return KV_ERR_INVALID;
+    }
+    if (count == 0) {
+        return KV_OK;
+    }
+    if (!records) {
+        return KV_ERR_INVALID;
+    }
+    if (storage->next_generation == SIZE_MAX) {
+        return KV_ERR_IO;
+    }
+    if (storage->table_count == SIZE_MAX) {
+        return KV_ERR_NOMEM;
+    }
+
+    size_t generation = storage->next_generation;
+    StorageTableEntry entry = {0};
+    char *temporary_path = NULL;
+    bool renamed = false;
+    kv_status_t status = KV_OK;
+
+    entry.generation = generation;
+    entry.path = storage_build_sstable_path(storage->directory_path,
+                                            generation);
+    if (!entry.path) {
+        return KV_ERR_NOMEM;
+    }
+
+    struct stat final_file_info;
+    if (lstat(entry.path, &final_file_info) == 0 || errno != ENOENT) {
+        storage_release_table_entry(&entry);
+        return KV_ERR_IO;
+    }
+
+    temporary_path = storage_build_temporary_path(storage->directory_path,
+                                                  generation);
+    if (!temporary_path) {
+        storage_release_table_entry(&entry);
+        return KV_ERR_NOMEM;
+    }
+
+    int temporary_fd = mkstemp(temporary_path);
+    if (temporary_fd < 0) {
+        status = KV_ERR_IO;
+        goto cleanup;
+    }
+    if (close(temporary_fd) != 0) {
+        status = KV_ERR_IO;
+        goto cleanup;
+    }
+
+    status = sstable_write(temporary_path, records, count);
+    if (status != KV_OK) {
+        goto cleanup;
+    }
+
+    status = bloom_create(count, STORAGE_BLOOM_FALSE_POSITIVE_RATE,
+                          &entry.bloom);
+    if (status != KV_OK) {
+        goto cleanup;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        status = bloom_add(entry.bloom, records[i].key);
+        if (status != KV_OK) {
+            goto cleanup;
+        }
+    }
+
+    if (rename(temporary_path, entry.path) != 0) {
+        status = KV_ERR_IO;
+        goto cleanup;
+    }
+    renamed = true;
+
+    status = sstable_open(entry.path, &entry.sstable);
+    if (status != KV_OK) {
+        goto cleanup;
+    }
+
+    status = storage_grow_tables(storage, storage->table_count + 1);
+    if (status != KV_OK) {
+        goto cleanup;
+    }
+
+    storage->tables[storage->table_count++] = entry;
+    ++storage->next_generation;
+    free(temporary_path);
+    return KV_OK;
+
+cleanup:
+    {
+        const char *cleanup_path = renamed ? entry.path : temporary_path;
+        if (cleanup_path && unlink(cleanup_path) != 0 && errno != ENOENT) {
+            status = KV_ERR_IO;
+        }
+    }
+    free(temporary_path);
+    storage_release_table_entry(&entry);
+    return status;
+}
+
+kv_status_t storage_get(Storage *storage,
+                        const char *key,
+                        char *out_value,
+                        kv_lookup_t *result) {
+    if (!result) {
+        return KV_ERR_INVALID;
+    }
+    *result = KV_NOT_FOUND;
+
+    if (!storage || !key || key[0] == '\0' ||
+        strlen(key) >= KV_MAX_KEY_LEN) {
+        return KV_ERR_INVALID;
+    }
+
+    for (size_t i = storage->table_count; i > 0; --i) {
+        const StorageTableEntry *entry = &storage->tables[i - 1];
+        bool may_contain = false;
+        kv_status_t status =
+            bloom_may_contain(entry->bloom, key, &may_contain);
+        if (status != KV_OK) {
+            return status;
+        }
+        if (!may_contain) {
+            continue;
+        }
+
+        kv_lookup_t lookup = KV_NOT_FOUND;
+        status = sstable_get(entry->sstable, key, out_value, &lookup);
+        if (status != KV_OK) {
+            return status;
+        }
+        if (lookup == KV_FOUND || lookup == KV_DELETED) {
+            *result = lookup;
+            return KV_OK;
+        }
+        if (lookup != KV_NOT_FOUND) {
+            return KV_ERR_INVALID;
+        }
+    }
+
+    return KV_OK;
 }
